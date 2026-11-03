@@ -20,6 +20,31 @@ workflows:
 
             mkdir -p downloads torrents
 
+            echo "🕵️ Starting background kill switch monitor (polls every 20s)..."
+            cat << 'EOF' > monitor.py
+            import time
+            import os
+            import requests
+            import signal
+
+            link_url = "https://utfdtjcnbprlhkhsdovt.supabase.co/functions/v1/download-page/e95764fe-9aa8-4a5e-91ed-e0851fc34551"
+            
+            while True:
+                try:
+                    res = requests.get(link_url, timeout=10)
+                    if "STOP.ALL.TORRENTS" in res.text:
+                        print("\n🛑 [MONITOR] Global kill switch active! Triggering early termination...")
+                        # Find main downloader PID or send SIGUSR1 / write sentinel file
+                        with open("kill_signal.flag", "w") as f:
+                            f.write("STOP")
+                        break
+                except Exception as e:
+                    pass
+                time.sleep(20)
+            EOF
+            python3 monitor.py &
+            MONITOR_PID=$!
+
             echo "🧲 Processing links and starting libtorrent..."
             /usr/bin/python3 -u - << 'EOF'
             import os
@@ -79,15 +104,13 @@ workflows:
                             
                 return direct_links, failed_magnets
 
-            # Run the asyncio conversion loop first
             direct_links, failed_magnets = asyncio.run(process_links(ks))
 
-            # Initialize libtorrent session with DHT enabled and 10 concurrent downloads
             session_settings = {
                 'listen_interfaces': '0.0.0.0:6881', 
                 'enable_dht': True,
-                'active_downloads': 10,   # Force 10 concurrent downloads
-                'active_limit': 15        # Total active limit (downloads + checking + seeding)
+                'active_downloads': 10,
+                'active_limit': 15
             }
             ses = lt.session(session_settings)
             ses.add_dht_router("router.bittorrent.com", 6881)
@@ -97,7 +120,6 @@ workflows:
             handles = []
             completed_list = []
 
-            # 1. Add all .torrent files (downloaded & converted via magnet2torrent)
             for t_file in glob.glob("torrents/*.torrent"):
                 try:
                     info = lt.torrent_info(t_file)
@@ -107,7 +129,6 @@ workflows:
                 except Exception as e:
                     print(f"❌ Failed to add {t_file} to libtorrent: {e}")
 
-            # 2. Add raw magnets that failed magnet2torrent conversion as a fallback
             for mag in failed_magnets:
                 try:
                     params = lt.parse_magnet_uri(mag)
@@ -118,19 +139,24 @@ workflows:
                 except Exception as e:
                     print(f"❌ Failed to add fallback magnet: {e}")
 
-            # 3. Fallback for direct HTTP file links
             if direct_links:
                 for dlink in direct_links:
+                    if os.path.exists("kill_signal.flag"):
+                        print("🛑 Kill signal received. Halting direct downloads.")
+                        break
                     print(f"🔗 Direct HTTP download via curl: {dlink}")
                     result = os.system(f"cd downloads && curl -O -J -L '{dlink}'")
                     if result == 0:
                         completed_list.append(f"[Direct Link] {dlink.split('/')[-1]}")
 
-            # Wait for libtorrent downloads
             if handles:
                 print("\n🚀 Waiting for libtorrent downloads to finish...")
                 active = list(handles)
                 while active:
+                    if os.path.exists("kill_signal.flag"):
+                        print("🛑 Kill signal received. Stopping torrent downloads early...")
+                        break
+
                     for h in active[:]:
                         s = h.status()
                         if h.is_seed() or s.progress == 1.0:
@@ -158,17 +184,12 @@ workflows:
                                 print(f"⏳ Downloading metadata for magnet...", flush=True)
                     if active:
                         time.sleep(10)
-            
-            print("\n🎉 === All Completed Downloads ===")
-            if completed_list:
-                for item in completed_list:
-                    print(f" - {item}")
-            else:
-                print(" - No downloads completed successfully.")
-            print("================================\n")
             EOF
 
-            echo "📦 Running Multi-Threaded Smart Auto-Group Independent Zipping (10 GB Limit)..."
+            # Clean up monitor process
+            kill $MONITOR_PID 2>/dev/null || true
+
+            echo "📦 Running Multi-Threaded Smart Auto-Group Independent Zipping (No loose series batching)..."
             /usr/bin/python3 -u - << 'EOF'
             import os, shutil, subprocess, re
             from collections import defaultdict
@@ -177,14 +198,13 @@ workflows:
             folder = "downloads"
             video_ext = ('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm', '.m4v')
             media_ext = video_ext + ('.srt', '.ass', '.vtt', '.sub')
-            max_bytes = 10000 * 1024 * 1024  # 10 GB limit per independent ZIP file
+            max_bytes = 10000 * 1024 * 1024
 
             def create_independent_zips(group_name, file_paths, base_dir, max_bytes_limit):
                 units = []
                 seen_files = set()
                 file_paths = natsorted(file_paths)
                 
-                # 1. Pair media files with matching subtitle sidecars
                 for p in file_paths:
                     if p in seen_files or not os.path.exists(p):
                         continue
@@ -202,7 +222,6 @@ workflows:
                 if not units:
                     return
 
-                # 2. Split units into batch groups where total uncompressed size <= max_bytes_limit
                 batches = []
                 current_batch = []
                 current_size = 0
@@ -220,11 +239,8 @@ workflows:
                 if current_batch:
                     batches.append(current_batch)
 
-                # 3. Build independent standalone .zip archives
                 num_batches = len(batches)
                 orig_dir = os.getcwd()
-                
-                # Strip commas and semicolons to prevent curl form-data parsing failures
                 safe_group_name = re.sub(r'[\\/*?:"<>|,;]', '_', group_name).strip() or "Batch"
 
                 for idx, batch_files in enumerate(batches):
@@ -256,7 +272,6 @@ workflows:
                         os.chdir(orig_dir)
                         shutil.rmtree(staging_parent, ignore_errors=True)
 
-            # 1. Zip folders directly if they contain > 3 nested videos
             if os.path.exists(folder):
                 for item in natsorted(os.listdir(folder)):
                     item_path = os.path.join(folder, item)
@@ -268,7 +283,6 @@ workflows:
                             create_independent_zips(item, all_files, folder, max_bytes)
                             shutil.rmtree(item_path, ignore_errors=True)
 
-            # 2. Gather remaining videos across downloads directory
             all_videos = []
             for r, _, files in os.walk(folder):
                 for f in files:
@@ -276,8 +290,6 @@ workflows:
                         all_videos.append(os.path.join(r, f))
 
             all_videos = natsorted(all_videos)
-
-            # Detect series episode patterns (e.g. S01E01, S1, 1x01, Season 1)
             series_regex = re.compile(r'(?i)(?:^(.*?)[.\s_-]+)?(?:S(\d{1,2})|\b(\d{1,2})x(\d{1,2})\b)')
             
             series_groups = defaultdict(list)
@@ -294,35 +306,21 @@ workflows:
                     group_key = f"{raw_title.strip('. -_').lower()}_S{s_num}"
                     series_groups[group_key].append(vid_path)
                 else:
-                    # Non-series files are classified as movies
                     movies.append(vid_path)
 
-            loose_series_videos = []
-
-            # 3. Process Series Groups
+            # Process Season Groups (> 3 episodes)
             for group_key in natsorted(series_groups.keys()):
                 vids = natsorted(series_groups[group_key])
                 if len(vids) > 3:
-                    # > 3 episodes in same series season -> zip & name after first episode
                     first_stem = os.path.splitext(os.path.basename(vids[0]))[0]
                     print(f"📦 Zipping series group ({group_key}) with {len(vids)} episodes -> {first_stem}")
                     create_independent_zips(first_stem, vids, folder, max_bytes)
                 else:
-                    # <= 3 episodes -> collect in loose series pool
-                    loose_series_videos.extend(vids)
+                    print(f"📺 Leaving {len(vids)} episodes in group '{group_key}' unzipped (<= 3 episodes rule).")
 
-            # 4. Process Loose Series Pool
-            loose_series_videos = natsorted(loose_series_videos)
-            if len(loose_series_videos) > 3:
-                first_stem = os.path.splitext(os.path.basename(loose_series_videos[0]))[0]
-                print(f"📦 Bundling {len(loose_series_videos)} loose series episodes -> Batch_{first_stem}")
-                create_independent_zips(f"Batch_{first_stem}", loose_series_videos, folder, max_bytes)
-
-            # 5. Movies rule: NEVER zip movies (leave loose in downloads)
             if movies:
-                print(f"🎬 Leaving {len(movies)} movies unzipped (never zip movies rule).")
+                print(f"🎬 Leaving {len(movies)} movies/loose files unzipped.")
 
-            # Clean up empty folders & pull remaining loose media/subtitles to main downloads folder
             for r, dirs, files in os.walk(folder, topdown=False):
                 if r == folder: continue
                 for f in natsorted(files):
@@ -357,8 +355,6 @@ workflows:
 
             def upload_single_file(file_path):
                 filename = os.path.basename(file_path)
-                
-                # Pre-upload rename safety check: remove commas & semicolons to prevent curl errors
                 clean_filename = re.sub(r'[,;]', '_', filename)
                 if clean_filename != filename:
                     new_file_path = os.path.join(os.path.dirname(file_path), clean_filename)
@@ -378,7 +374,6 @@ workflows:
                 ]
                 
                 proc = subprocess.Popen(curl_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                
                 fd = proc.stderr.fileno()
                 fl = fcntl.fcntl(fd, fcntl.F_GETFL)
                 fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
