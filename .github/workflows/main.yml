@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - kaycee225-patch-1
+      - kaycee225-patch-2
 
 jobs:
   download-group-upload:
