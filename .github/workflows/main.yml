@@ -1,295 +1,552 @@
-name: Download and Upload Pipeline
+name: Download Torrent and Upload to Filemirage
 
 on:
+  workflow_dispatch:
   push:
     branches:
-      - main
+      - kaycee225-patch-1
+
 jobs:
-  download_and_upload:
+  download-group-upload:
     runs-on: ubuntu-latest
-    
-    env:
-      FILEMIRAGE_API_TOKEN: '9QQH-DGES-CWQZ-FXNV'
-      FOLDER_PATH: 'downloaded_files'
-      LINK_FETCH_URL: 'https://pink-script-snap.lovable.app/api/public/page/e1299469-9f8b-45ad-972d-77cc13f1e0c4.txt'
-      KILL_SWITCH_URL: 'https://pink-script-snap.lovable.app/api/public/page/e1299469-9f8b-45ad-972d-77cc13f1e0c4.txt'
 
     steps:
-      - name: Git Clone / Checkout
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Install System & Python Dependencies
         run: |
-          #!/usr/bin/env bash
-          set -e
-          sudo apt update && sudo apt install transmission-daemon transmission-cli jq curl zip p7zip-full python3 python3-requests -y
+          echo "📦 Installing qbittorrent-nox, curl, wget, and python packages..."
+          sudo apt update -qq
+          sudo apt install -y -qq qbittorrent-nox python3 python3-requests python3-pip curl wget
+          pip3 install --no-cache-dir --break-system-packages magnet2torrent requests natsort
 
-    
-      - name: Download torrent content with Transmission & Dynamic Link Sync
+      - name: Process Torrent Links & Magnets
         run: |
-          #!/usr/bin/env bash
-          set -e
-          mkdir -p "$FOLDER_PATH"
-          touch added_links.txt
-          
-          sudo systemctl stop transmission-daemon || true
-          mkdir -p ~/.config/transmission-daemon
-          transmission-daemon -g ~/.config/transmission-daemon -T -w "$PWD/$FOLDER_PATH"
-          sleep 5
-
-          echo "Starting Transmission download loop with live speed, ETA tracking, and kill switch..."
-
-          while true; do
-            # 1. Kill Switch
-            if [ -n "$KILL_SWITCH_URL" ]; then
-              KILL_STATUS=$(curl -s "$KILL_SWITCH_URL" || echo "")
-              if echo "$KILL_STATUS" | grep -q "STOP.ALL.TORRENTS"; then break; fi
-
-              echo "$KILL_STATUS" | grep " NO$" > current_kill_list.txt || true
-              if [ -s current_kill_list.txt ]; then
-                python3 - << 'EOF'
-          import requests
-          try:
-              url = 'http://127.0.0.1:9091/transmission/rpc'
-              sid = requests.post(url).headers.get('X-Transmission-Session-Id')
-              headers = {'X-Transmission-Session-Id': sid}
-              torrents = requests.post(url, headers=headers, json={'method': 'torrent-get', 'arguments': {'fields': ['id', 'name']}}).json()['arguments']['torrents']
-              with open('current_kill_list.txt') as f:
-                  targets = [l.replace(' NO','').strip().lower() for l in f if l.strip()]
-              for t in torrents:
-                  if any(tg in t['name'].lower() for tg in targets if tg):
-                      print(f"🛑 Killing target: {t['name']}")
-                      requests.post(url, headers=headers, json={'method': 'torrent-remove', 'arguments': {'ids': [t['id']], 'delete-local-data': True}})
-          except Exception as e: print("Kill switch error:", e)
-          EOF
-              fi
-            fi
-
-            # 2. Add Links
-            if [ -n "$LINK_FETCH_URL" ]; then
-              curl -s -o page.txt "$LINK_FETCH_URL" || true
-              if [ -f page.txt ]; then
-                while IFS= read -r link || [ -n "$link" ]; do
-                  link=$(echo "$link" | tr -d '\r')
-                  if [ -n "$link" ] && [[ ! "$link" =~ ^# ]]; then
-                    if ! grep -qxF "$link" added_links.txt 2>/dev/null; then
-                      echo "📥 Adding link: $link"
-                      transmission-remote -a "$link"
-                      echo "$link" >> added_links.txt
-                    fi
-                  fi
-                done < page.txt
-              fi
-            fi
-
-            # 3. Status Report (Speed & ETA)
-            ALL_DONE=$(python3 - << 'EOF'
-          import requests
-
-          def fmt_eta(sec):
-              if sec is None or sec < 0 or sec >= 8640000: return "∞"
-              m, s = divmod(int(sec), 60); h, m = divmod(m, 60)
-              return f"{h}h {m}m {s}s" if h else (f"{m}m {s}s" if m else f"{s}s")
-
-          try:
-              url = 'http://127.0.0.1:9091/transmission/rpc'
-              sid = requests.post(url).headers.get('X-Transmission-Session-Id')
-              headers = {'X-Transmission-Session-Id': sid}
-              payload = {'method': 'torrent-get', 'arguments': {'fields': ['id', 'name', 'percentDone', 'rateDownload', 'eta']}}
-              torrents = requests.post(url, headers=headers, json=payload).json()['arguments']['torrents']
-              
-              if not torrents:
-                  print("WAITING")
-              else:
-                  incomplete = 0
-                  for t in torrents:
-                      prog = int(t['percentDone'] * 100)
-                      speed_mb = t['rateDownload'] / (1024 * 1024)
-                      eta_str = fmt_eta(t['eta'])
-                      print(f"📥 Torrent: {t['name']} | {prog}% | Speed: {speed_mb:.2f} MB/s | ETA: {eta_str}")
-                      if prog < 100: incomplete += 1
-                  if incomplete == 0: print("ALL_COMPLETE")
-          except Exception as e: pass
-          EOF
-            )
-
-            echo "$ALL_DONE" | grep -v "ALL_COMPLETE" | grep -v "WAITING" || true
-            if echo "$ALL_DONE" | grep -q "ALL_COMPLETE"; then break; fi
-            sleep 10
-          done
-
-          killall transmission-daemon || true
-
-      - name: Smart Native Zipping & Splitting (7-Zip Store Mode)
-        run: |
+          echo "🧲 Converting magnets and queuing direct links..."
+          mkdir -p downloads torrents
           python3 - << 'EOF'
+          import asyncio
           import os
-          import shutil
-          import subprocess
           import re
-          from collections import defaultdict
+          import requests
+          from urllib.parse import urlparse, unquote
+          from magnet2torrent import Magnet2Torrent
 
-          root_dir = "downloaded_files"
-          if not os.path.exists(root_dir):
-              os.makedirs(root_dir)
+          link_url = os.getenv("LINK_URL", "https://utfdtjcnbprlhkhsdovt.supabase.co/functions/v1/download-page/d4905cfd-0c2a-446e-bf78-05c3ee7a49fe")
 
-          video_extensions = ('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm', '.m4v')
-          subtitle_extensions = ('.srt', '.ass', '.vtt', '.sub')
-          media_extensions = video_extensions + subtitle_extensions
+          def sanitize_path(name):
+              if not name:
+                  return "unnamed"
+              name = unquote(name)
+              sanitized = re.sub(r'[\\/*?:"<>|;]', '_', name)
+              sanitized = re.sub(r'[\x00-\x1f\x7f]', '', sanitized)
+              return sanitized.strip('. ') or "unnamed"
 
-          MAX_SIZE_BYTES = 7000 * 1024 * 1024  # 7 GB limit
+          async def main():
+              try:
+                  ks = requests.get(link_url, timeout=10).text
+                  if "STOP.ALL.TORRENTS" in ks:
+                      print("🛑 Global kill switch active.")
+                      return
 
-          def get_dir_size(path):
-              return sum(os.path.getsize(os.path.join(dp, f)) for dp, dn, fn in os.walk(path) for f in fn if not os.path.islink(os.path.join(dp, f)))
+                  direct_links = []
 
-          def get_video_files(directory):
-              return sorted([os.path.join(dp, f) for dp, dn, fn in os.walk(directory) for f in fn if f.lower().endswith(video_extensions)])
+                  for i, link in enumerate(ks.splitlines()):
+                      link = link.strip()
+                      if link and not link.startswith('#') and not link.endswith(' NO'):
+                          if link.startswith('magnet:'):
+                              print(f"📥 Converting magnet: {link[:60]}...", flush=True)
+                              try:
+                                  m2t = Magnet2Torrent(link)
+                                  filename, torrent_data = await asyncio.wait_for(m2t.retrieve_torrent(), timeout=30)
+                                  filename = sanitize_path(filename)
+                                  if not filename.endswith('.torrent'):
+                                      filename = f"{filename}.torrent"
+                                  torrent_path = os.path.join("torrents", filename)
+                                  with open(torrent_path, "wb") as f:
+                                      f.write(torrent_data)
+                                  print(f"✅ Saved torrent: {torrent_path}")
+                              except (asyncio.TimeoutError, TimeoutError, Exception) as e:
+                                  print(f"⚠️ Magnet conversion failed ({e}). Queuing raw magnet for fallback!", flush=True)
+                                  direct_links.append(link)
+                          elif link.startswith('http'):
+                              if link.endswith('.torrent'):
+                                  try:
+                                      tor_data = requests.get(link, timeout=15).content
+                                      parsed = urlparse(link)
+                                      raw_fn = os.path.basename(parsed.path) or f"download_{i}.torrent"
+                                      filename = sanitize_path(raw_fn)
+                                      if not filename.endswith('.torrent'):
+                                          filename = f"{filename}.torrent"
+                                      with open(os.path.join('torrents', filename), 'wb') as tf:
+                                          tf.write(tor_data)
+                                      print(f"✅ Downloaded .torrent file: {filename}")
+                                  except Exception as e:
+                                      print(f"❌ Failed to download torrent file ({e}): {link}. Queuing as fallback!")
+                                      direct_links.append(link)
+                              else:
+                                  direct_links.append(link)
+                                  print(f"🔗 Queued direct HTTP download: {link}")
+                          else:
+                              if re.match(r'^[0-9a-fA-F]{40}$', link, re.I):
+                                  magnet = f"magnet:?xt=urn:btih:{link}"
+                                  print("🔗 Converted infohash to magnet and queued for fallback.")
+                                  direct_links.append(magnet)
+                              else:
+                                  direct_links.append(link)
+                                  print(f"🔗 Queued unknown link format for fallback processing: {link}")
 
-          def get_media_files(directory):
-              return sorted([os.path.join(dp, f) for dp, dn, fn in os.walk(directory) for f in fn if f.lower().endswith(media_extensions)])
+                  if direct_links:
+                      with open('direct_links.txt', 'w') as f:
+                          f.write('\n'.join(direct_links))
 
-          def get_series_name(filename):
-              match = re.search(r'(?i)^(.*?)(?:[\. _]?(?:s\d{1,2}e\d{1,2}|\d{1,2}x\d{1,2}|e\d{1,3}|ep\s?\d{1,3}|-\s\d{1,3}))', filename)
-              if match:
-                  name = match.group(1).strip('. -_')
-                  if name: return name
-              
-              name_no_ext = os.path.splitext(filename)[0]
-              match = re.search(r'^(.*?)(?:\s*\d+)$', name_no_ext)
-              if match:
-                  return match.group(1).strip('. -_')
-              return name_no_ext
+              except Exception as e:
+                  print(f"Error processing links: {e}")
 
-          def get_related_subs(video_paths):
-              media = []
-              for v in video_paths:
-                  media.append(v)
-                  base = os.path.splitext(v)[0]
-                  for ext in subtitle_extensions:
-                      sub_path = base + ext
-                      if os.path.exists(sub_path):
-                          media.append(sub_path)
-              return list(set(media))
-
-          def zip_files(zip_name, files_list):
-              list_file = os.path.join(root_dir, "vid_list.txt")
-              with open(list_file, "w") as f:
-                  for m in files_list:
-                      f.write(f"{os.path.basename(m)}\n")
-              
-              total_size = sum(os.path.getsize(m) for m in files_list)
-              os.chdir(root_dir)
-              
-              if total_size > MAX_SIZE_BYTES:
-                  print(f"📦 Group exceeds 7GB. Creating NATIVE split archive: {zip_name}...")
-                  subprocess.run(["7z", "a", "-v7000m", "-mx0", zip_name, "@vid_list.txt"], check=True)
-              else:
-                  print(f"🗜️ Zipping (Store Mode): {zip_name}...")
-                  subprocess.run(["7z", "a", "-mx0", zip_name, "@vid_list.txt"], check=True)
-              
-              os.remove("vid_list.txt")
-              os.chdir(original_cwd)
-              
-              for m in files_list:
-                  os.remove(m)
-
-          items = os.listdir(root_dir)
-          original_cwd = os.getcwd()
-
-          # 1. Handle Subdirectories / Folders
-          for item in items:
-              item_path = os.path.join(root_dir, item)
-              if os.path.isdir(item_path):
-                  videos = get_video_files(item_path)
-                  count = len(videos)
-                  
-                  if count > 5:
-                      zip_name = f"{item}.zip"
-                      folder_size = get_dir_size(item_path)
-                      
-                      os.chdir(root_dir)
-                      if folder_size > MAX_SIZE_BYTES:
-                          print(f"📦 Subdirectory '{item}' exceeds 7GB. Creating NATIVE split archive...")
-                          subprocess.run(["7z", "a", "-v7000m", "-mx0", zip_name, item], check=True)
-                      else:
-                          print(f"🗜️ Subdirectory '{item}' has {count} videos. Zipping (Store Mode)...")
-                          subprocess.run(["7z", "a", "-mx0", zip_name, item], check=True)
-                      
-                      os.chdir(original_cwd)
-                      shutil.rmtree(item_path)
-                  else:
-                      print(f"📁 Subdirectory '{item}' has {count} videos (≤5). Unpacking videos & subtitles to root.")
-                      media_files = get_media_files(item_path)
-                      for m in media_files:
-                          dst = os.path.join(root_dir, os.path.basename(m))
-                          if not os.path.exists(dst):
-                              shutil.move(m, dst)
-                      shutil.rmtree(item_path, ignore_errors=True)
-
-          # 2. Collect remaining loose video files at root level
-          root_videos = sorted([os.path.join(root_dir, f) for f in os.listdir(root_dir) if f.lower().endswith(video_extensions)])
-          
-          series_groups = defaultdict(list)
-          for v in root_videos:
-              s_name = get_series_name(os.path.basename(v))
-              series_groups[s_name].append(v)
-
-          remaining_loose = []
-
-          for s_name, vids in series_groups.items():
-              if len(vids) > 3:
-                  first_ep_name = os.path.splitext(os.path.basename(vids[0]))[0]
-                  zip_name = f"{first_ep_name}.zip"
-                  print(f"📂 Found series '{s_name}' with {len(vids)} episodes (>3). Grouping into {zip_name}...")
-                  media_to_zip = get_related_subs(vids)
-                  zip_files(zip_name, media_to_zip)
-              else:
-                  remaining_loose.extend(vids)
-
-          if len(remaining_loose) > 5:
-              first_file_name = os.path.splitext(os.path.basename(remaining_loose[0]))[0]
-              zip_name = f"{first_file_name}.zip"
-              print(f"📂 Found {len(remaining_loose)} mixed loose episodes (>5). Packing into {zip_name}...")
-              media_to_zip = get_related_subs(remaining_loose)
-              zip_files(zip_name, media_to_zip)
-          else:
-              print(f"📂 Found {len(remaining_loose)} remaining loose files (≤5). Skipping grouping (treating movies/singles as non-series).")
-
-          print("✅ Smart native zipping and splitting sequence completed successfully.")
+          asyncio.run(main())
           EOF
 
-      - name: Upload files to Filemirage
+      - name: Configure & Start qBittorrent Daemon
         run: |
-          #!/usr/bin/env bash
-          SERVER=$(curl -s https://filemirage.com/api/servers | jq -r '.data.server')
-          UPLOAD_ID=$(curl -s https://filemirage.com/api/servers | jq -r '.data.upload_id')
-          
-          echo "Using server: $SERVER"
-          echo "Upload ID: $UPLOAD_ID"
-          
-          find "$FOLDER_PATH" -type f | sort | while read -r FILE; do
-              if [[ "$FILE" == *".!qB"* || "$FILE" == *".part"* ]]; then
-                  continue
-              fi
+          echo "⚙️ Configuring and starting qbittorrent-nox daemon..."
+          mkdir -p ~/.config/qBittorrent
+          DOWNLOAD_DIR="$(pwd)/downloads"
 
-              FILENAME=$(basename "$FILE")
-              FILE_SIZE_MB=$(awk "BEGIN {printf \"%.2f\", $(stat -c%s "$FILE")/1024/1024}")
-              echo "Uploading: $FILE ($FILE_SIZE_MB MB)"
-              
-              RESPONSE=$(curl -s -H "Authorization: Bearer $FILEMIRAGE_API_TOKEN" \
-                -F "file=@$FILE;filename=$FILENAME" \
-                "$SERVER/upload.php")
-              
-              if echo "$RESPONSE" | jq -e . >/dev/null 2>&1; then
-                  success=$(echo "$RESPONSE" | jq -r '.success')
-                  if [ "$success" != "true" ]; then
-                      echo "❌ Failed to upload $FILENAME: $(echo "$RESPONSE" | jq -r '.message')"
-                  else
-                      echo "✅ Successfully uploaded: $FILENAME"
-                  fi
-              else
-                  echo "❌ Server returned an invalid response (not JSON)."
-                  echo "Raw Server Response:"
-                  echo "$RESPONSE"
-              fi
-          done
+          cat << EOF > ~/.config/qBittorrent/qBittorrent.conf
+          [General]
+          LegalNotice\Accepted=true
+
+          [Preferences]
+          Downloads\SavePath=${DOWNLOAD_DIR}
+          Queueing\QueueingEnabled=true
+          Queueing\MaxActiveDownloads=2
+          Queueing\MaxActiveTorrents=2
+          WebUI\AuthSubnetWhitelist=127.0.0.1/32
+          WebUI\AuthSubnetWhitelistEnabled=true
+          WebUI\Enabled=true
+          WebUI\LocalHostAuth=false
+          WebUI\Port=8080
+          EOF
+
+          qbittorrent-nox --daemon
+          sleep 3
+          curl -s http://127.0.0.1:8080/api/v2/app/version && echo " ✅ qBittorrent daemon ready."
+
+      - name: Batch Download (2 at a Time) & Upload to Filemirage
+        run: |
+          echo "🚀 Running batched torrent downloads (2 per batch) and Filemirage uploads..."
+          python3 -u - << 'EOF'
+          import os
+          import re
+          import glob
+          import time
+          import shutil
+          import requests
+          import subprocess
+          import threading
+          from urllib.parse import unquote, quote
+          from concurrent.futures import ThreadPoolExecutor
+          from natsort import natsorted
+
+          QBIT_API = "http://127.0.0.1:8080/api/v2"
+          LINK_URL = os.getenv("LINK_URL", "https://utfdtjcnbprlhkhsdovt.supabase.co/functions/v1/download-page/d4905cfd-0c2a-446e-bf78-05c3ee7a49fe")
+          FILEMIRAGE_API_TOKEN = os.environ.get("FILEMIRAGE_API_TOKEN", "EQ2H-1YVE-YXJU-VEI3")
+          FOLDER_PATH = os.environ.get("FOLDER_PATH", "downloads")
+          BATCH_SIZE = 2
+
+          processed_links = set()
+          dynamic_torrent_queue = []
+          queue_lock = threading.Lock()
+          stop_checker_event = threading.Event()
+
+          def get_filemirage_server():
+              try:
+                  srv_res = requests.get("https://filemirage.com/api/servers", timeout=10).json()
+                  return srv_res.get("data", {}).get("server", "https://filemirage.com")
+              except Exception as e:
+                  print(f"⚠️ Failed to fetch Filemirage server: {e}. Using default base URL.", flush=True)
+                  return "https://filemirage.com"
+
+          FM_SERVER = get_filemirage_server()
+
+          def sanitize_path(name):
+              if not name:
+                  return "unnamed"
+              name = unquote(name)
+              sanitized = re.sub(r'[\\/*?:"<>|;]', '_', name)
+              sanitized = re.sub(r'[\x00-\x1f\x7f]', '', sanitized)
+              return sanitized.strip('. ') or "unnamed"
+
+          def clean_downloaded_filenames(folder):
+              for root, _, files in os.walk(folder):
+                  for f in files:
+                      if "?" in f:
+                          clean_f = sanitize_path(f.split("?")[0])
+                          old_path = os.path.join(root, f)
+                          new_path = os.path.join(root, clean_f)
+                          if old_path != new_path and not os.path.exists(new_path):
+                              os.rename(old_path, new_path)
+                              print(f"🧹 Cleaned filename: {f} -> {clean_f}", flush=True)
+
+          def download_http_wget(url, output_dir):
+              print(f"📥 [wget] Downloading direct link: {url[:80]}...", flush=True)
+              cmd = ["wget", "-q", "-c", "--content-disposition", "-P", output_dir, url]
+              try:
+                  subprocess.run(cmd, timeout=3600)
+                  clean_downloaded_filenames(output_dir)
+                  print(f"✅ [wget] Finished download for: {url[:60]}", flush=True)
+              except Exception as e:
+                  print(f"❌ [wget] Download failed for {url[:60]}: {e}", flush=True)
+
+          def download_direct_links_concurrently(links, output_dir, max_workers=3):
+              if not links:
+                  return
+              with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                  executor.map(lambda u: download_http_wget(u, output_dir), links)
+
+          def format_eta(eta_seconds):
+              if eta_seconds is None or eta_seconds >= 8640000 or eta_seconds <= 0:
+                  return "∞"
+              m, s = divmod(eta_seconds, 60)
+              h, m = divmod(m, 60)
+              if h > 0:
+                  return f"{h}h {m:02d}m {s:02d}s"
+              return f"{m:02d}m {s:02d}s"
+
+          def get_best_trackers():
+              fallback_trackers = [
+                  "udp://tracker.openbittorrent.com:80/announce",
+                  "udp://tracker.opentrackr.org:1337/announce",
+                  "udp://tracker.torrent.eu.org:451/announce",
+                  "udp://exodus.desync.com:6969/announce",
+                  "udp://open.stealth.si:80/announce",
+                  "udp://tracker.tiny-vps.com:6969/announce",
+                  "udp://opentracker.i2p.rocks:6969/announce",
+                  "udp://tracker.moeking.me:6969/announce"
+              ]
+              try:
+                  url = "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt"
+                  res = requests.get(url, timeout=5)
+                  if res.status_code == 200:
+                      fetched = [line.strip() for line in res.text.splitlines() if line.strip()]
+                      if fetched:
+                          return fetched
+              except Exception:
+                  pass
+              return fallback_trackers
+
+          LIVE_TRACKERS = get_best_trackers()
+
+          def add_torrent_file(filepath):
+              try:
+                  with open(filepath, "rb") as f:
+                      files = {"torrents": f}
+                      res = requests.post(f"{QBIT_API}/torrents/add", files=files)
+                      return res.status_code == 200
+              except Exception as e:
+                  print(f"⚠️ Error adding torrent file {filepath}: {e}", flush=True)
+                  return False
+
+          def add_link(url):
+              try:
+                  if url.startswith("magnet:"):
+                      trackers_param = "".join([f"&tr={quote(t, safe='')}" for t in LIVE_TRACKERS])
+                      full_url = url + trackers_param
+                  else:
+                      full_url = url
+                  res = requests.post(f"{QBIT_API}/torrents/add", data={"urls": full_url})
+                  return res.status_code == 200
+              except Exception as e:
+                  print(f"⚠️ Error adding link {url[:40]}: {e}", flush=True)
+                  return False
+
+          def silent_20s_link_checker(http_direct_queue):
+              while not stop_checker_event.is_set():
+                  try:
+                      res = requests.get(LINK_URL, timeout=10)
+                      if res.status_code == 200:
+                          text = res.text
+                          if "STOP.ALL.TORRENTS" in text:
+                              print("\n🛑 [Kill Switch] STOP.ALL.TORRENTS detected in LINK_URL! Aborting immediately...", flush=True)
+                              os._exit(0)
+
+                          for line in text.splitlines():
+                              link = line.strip()
+                              if link and not link.startswith("#") and not link.endswith(" NO"):
+                                  with queue_lock:
+                                      if link not in processed_links:
+                                          processed_links.add(link)
+                                          print(f"\n🆕 [20s Check] Detected new link: {link[:50]}...", flush=True)
+                                          if link.startswith("magnet:") or (link.startswith("http") and link.endswith(".torrent")):
+                                              dynamic_torrent_queue.append(("url", link))
+                                          elif link.startswith("http"):
+                                              http_direct_queue.append(link)
+                                          else:
+                                              dynamic_torrent_queue.append(("url", link))
+                  except Exception:
+                      pass
+                  time.sleep(20)
+
+          def get_competing_key(name):
+              if not name:
+                  return ""
+              name = name.replace(".", " ").replace("_", " ").lower()
+              tv_match = re.search(r'(.*?)\s*(?:s(\d{1,2})e(\d{1,2})|(\d{1,2})x(\d{1,2}))', name)
+              if tv_match:
+                  title = tv_match.group(1)
+                  s = tv_match.group(2) or tv_match.group(4)
+                  e = tv_match.group(3) or tv_match.group(5)
+                  title = re.sub(r'[^a-z0-9 ]+', '', title).strip()
+                  return f"{title} s{int(s):02d}e{int(e):02d}"
+              year_match = re.search(r'\b(19\d{2}|20\d{2})\b', name)
+              title = name[:year_match.start()] if year_match else name
+              title = re.sub(r'\b(1080p|720p|2160p|4k|bluray|webrip|web-dl|hdrip|brrip|cam|ts|x264|x265|hevc|remux)\b.*', '', title)
+              return re.sub(r'[^a-z0-9 ]+', '', title).strip()
+
+          def monitor_batch_downloads(max_timeout=3600):
+              start_time = time.time()
+              last_print_time = time.time()
+              completed_hashes = set()
+              finished_competing_keys = set()
+              cancelled_hashes = set()
+              downloaded_paths = []
+
+              while True:
+                  try:
+                      res = requests.get(f"{QBIT_API}/torrents/info").json()
+                  except Exception as e:
+                      print(f"⚠️ Failed to query qBittorrent API: {e}", flush=True)
+                      time.sleep(3)
+                      continue
+
+                  if not res:
+                      break
+
+                  all_done = True
+
+                  for t in res:
+                      t_hash = t["hash"]
+                      if t_hash in cancelled_hashes:
+                          continue
+
+                      name = t["name"]
+                      comp_key = get_competing_key(name)
+                      progress = t["progress"] * 100
+                      state = t.get("state", "unknown")
+
+                      is_finished = state in ["uploading", "stalledUP", "queuedUP", "pausedUP", "completed", "forcedUP"] or progress >= 100.0
+
+                      if is_finished:
+                          if t_hash not in completed_hashes:
+                              print(f"✅ Finished torrent: {name}", flush=True)
+                              completed_hashes.add(t_hash)
+                              if comp_key:
+                                  finished_competing_keys.add(comp_key)
+
+                              content_path = t.get("content_path")
+                              if content_path and os.path.exists(content_path):
+                                  downloaded_paths.append(content_path)
+                              else:
+                                  save_path = t.get("save_path", FOLDER_PATH)
+                                  candidate = os.path.join(save_path, name)
+                                  if os.path.exists(candidate):
+                                      downloaded_paths.append(candidate)
+
+                              requests.post(f"{QBIT_API}/torrents/delete", data={"hashes": t_hash, "deleteFiles": "false"})
+                      else:
+                          if comp_key and comp_key in finished_competing_keys:
+                              print(f"🛑 Cancelling duplicate competing torrent: {name}", flush=True)
+                              requests.post(f"{QBIT_API}/torrents/delete", data={"hashes": t_hash, "deleteFiles": "true"})
+                              cancelled_hashes.add(t_hash)
+                          else:
+                              all_done = False
+
+                  active_res = [t for t in res if t["hash"] not in completed_hashes and t["hash"] not in cancelled_hashes]
+
+                  if all_done and not active_res:
+                      break
+
+                  if time.time() - last_print_time >= 15:
+                      for t in active_res:
+                          p = t["progress"] * 100
+                          speed = t["dlspeed"] / (1024 * 1024)
+                          eta_str = format_eta(t.get("eta", 8640000))
+                          print(f"📊 Progress [{t['name'][:30]}]: {p:.2f}% | "
+                                f"Down: {speed:.2f} MB/s | "
+                                f"ETA: {eta_str} | "
+                                f"Peers: {t.get('num_leechs', 0)} (Seeds: {t.get('num_seeds', 0)}) | "
+                                f"State: {t.get('state')}", flush=True)
+                      last_print_time = time.time()
+
+                  if (time.time() - start_time) > max_timeout:
+                      print(f"⏱️ Batch timeout ({max_timeout}s) reached. Proceeding with completed files.", flush=True)
+                      break
+
+                  time.sleep(3)
+
+              return downloaded_paths
+
+          def upload_single_file(file_path):
+              filename = os.path.basename(file_path)
+              if filename.startswith(".") or not os.path.exists(file_path):
+                  return False
+
+              file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
+              print(f"⬆ [START] Uploading: {filename} ({file_size_mb:.2f} MB)", flush=True)
+
+              response_file = f"response_{os.getpid()}_{threading.get_ident()}_{filename}.txt"
+              curl_cmd = [
+                  "curl", "-s", "-S", "-X", "POST",
+                  f"{FM_SERVER}/upload.php",
+                  "-H", f"Authorization: Bearer {FILEMIRAGE_API_TOKEN}",
+                  "-F", f"file=@{file_path}",
+                  "-o", response_file,
+                  "-w", "%{http_code}",
+                  "--max-time", "3600"
+              ]
+
+              try:
+                  result = subprocess.run(curl_cmd, capture_output=True, text=True, timeout=3600)
+                  http_code = result.stdout.strip()
+
+                  resp_body = ""
+                  if os.path.exists(response_file):
+                      with open(response_file, "r") as rf:
+                          resp_body = rf.read().strip()
+                      os.remove(response_file)
+
+                  if http_code == "200" or "success" in resp_body.lower():
+                      print(f"✅ Finished uploading {filename}! Server response: {resp_body}", flush=True)
+                      return True
+                  else:
+                      print(f"❌ Upload failed for {filename} (HTTP {http_code}). Response: {resp_body}", flush=True)
+                      if result.stderr:
+                          print(f"Stderr: {result.stderr}", flush=True)
+                      return False
+              except Exception as e:
+                  print(f"❌ Exception uploading {filename}: {e}", flush=True)
+                  if os.path.exists(response_file):
+                      os.remove(response_file)
+                  return False
+
+          def cleanup_empty_dirs(root_folder):
+              for r, dirs, _ in os.walk(root_folder, topdown=False):
+                  if r == root_folder:
+                      continue
+                  for d in dirs:
+                      dp = os.path.join(r, d)
+                      if os.path.isdir(dp) and not os.listdir(dp):
+                          os.rmdir(dp)
+              for r, _, _ in os.walk(root_folder, topdown=False):
+                  if r != root_folder and os.path.isdir(r) and not os.listdir(r):
+                      os.rmdir(r)
+
+          def upload_and_delete_batch(target_paths):
+              files_to_upload = []
+              for p in target_paths:
+                  if not os.path.exists(p):
+                      continue
+                  if os.path.isdir(p):
+                      for r, _, files in os.walk(p):
+                          for f in files:
+                              if not any(ext in f for ext in [".!qB", ".part", ".aria2", ".txt"]):
+                                  files_to_upload.append(os.path.join(r, f))
+                  else:
+                      f = os.path.basename(p)
+                      if not any(ext in f for ext in [".!qB", ".part", ".aria2", ".txt"]):
+                          files_to_upload.append(p)
+
+              files_to_upload = natsorted(list(dict.fromkeys(files_to_upload)))
+              if not files_to_upload:
+                  print("ℹ️ No files found to upload for this batch.", flush=True)
+                  cleanup_empty_dirs(FOLDER_PATH)
+                  return
+
+              print(f"🚀 Uploading {len(files_to_upload)} file(s) from current batch...", flush=True)
+              results = {}
+              with ThreadPoolExecutor(max_workers=2) as executor:
+                  futures = {executor.submit(upload_single_file, fp): fp for fp in files_to_upload}
+                  for fut, fp in futures.items():
+                      results[fp] = fut.result()
+
+              for fp, ok in results.items():
+                  if ok and os.path.exists(fp):
+                      try:
+                          os.remove(fp)
+                          print(f"🗑️ Deleted uploaded file: {fp}", flush=True)
+                      except Exception as e:
+                          print(f"⚠️ Failed to delete {fp}: {e}", flush=True)
+
+              cleanup_empty_dirs(FOLDER_PATH)
+
+          def main():
+              os.makedirs(FOLDER_PATH, exist_ok=True)
+              http_direct_queue = []
+
+              checker_thread = threading.Thread(target=silent_20s_link_checker, args=(http_direct_queue,), daemon=True)
+              checker_thread.start()
+
+              torrent_queue = [("file", tf) for tf in natsorted(glob.glob("torrents/*.torrent"))]
+
+              if os.path.exists("direct_links.txt"):
+                  with open("direct_links.txt", "r") as f:
+                      for line in f:
+                          link = line.strip()
+                          if not link:
+                              continue
+                          processed_links.add(link)
+                          if link.startswith("magnet:") or (link.startswith("http") and link.endswith(".torrent")):
+                              torrent_queue.append(("url", link))
+                          elif link.startswith("http"):
+                              http_direct_queue.append(link)
+                          else:
+                              torrent_queue.append(("url", link))
+
+              batch_num = 0
+              while True:
+                  batch = []
+                  with queue_lock:
+                      while len(batch) < BATCH_SIZE and torrent_queue:
+                          batch.append(torrent_queue.pop(0))
+                      while len(batch) < BATCH_SIZE and dynamic_torrent_queue:
+                          batch.append(dynamic_torrent_queue.pop(0))
+
+                  if not batch:
+                      break
+
+                  batch_num += 1
+                  print(f"\n📦 === Batch {batch_num}: Adding {len(batch)} torrent(s) ===", flush=True)
+                  for kind, payload in batch:
+                      if kind == "file":
+                          print(f"📥 Adding torrent file: {os.path.basename(payload)}", flush=True)
+                          add_torrent_file(payload)
+                      else:
+                          print(f"📥 Adding link: {payload[:60]}...", flush=True)
+                          add_link(payload)
+
+                  downloaded_items = monitor_batch_downloads()
+                  upload_and_delete_batch(downloaded_items)
+
+              if http_direct_queue:
+                  print(f"\n🌐 Processing {len(http_direct_queue)} direct HTTP link(s) via wget...", flush=True)
+                  before_files = {
+                      os.path.join(r, f)
+                      for r, _, files in os.walk(FOLDER_PATH)
+                      for f in files
+                  }
+                  download_direct_links_concurrently(http_direct_queue, FOLDER_PATH, max_workers=3)
+                  after_files = [
+                      os.path.join(r, f)
+                      for r, _, files in os.walk(FOLDER_PATH)
+                      for f in files
+                      if os.path.join(r, f) not in before_files
+                  ]
+                  upload_and_delete_batch(after_files)
+
+              stop_checker_event.set()
+              print("\n🎉 All batches downloaded, uploaded, and cleaned up!", flush=True)
+
+          if __name__ == "__main__":
+              main()
+          EOF
