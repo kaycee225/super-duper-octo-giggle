@@ -27,7 +27,7 @@ jobs:
           mkdir -p downloads
           
           # Replace the URL below with your Google Drive folder link
-          GDRIVE_URL="https://drive.google.com/drive/u/0/mobile/folders/18BFCDHxnFnqsqUy4sYDnKUuom99S47xa?usp=sharing"
+          GDRIVE_URL="https://drive.google.com/drive/u/0/folders/1NtLGD5BD_RXIrkQkbcJu6Hqecj2l926s"
           
           gdown --folder "$GDRIVE_URL" -O downloads/
 
