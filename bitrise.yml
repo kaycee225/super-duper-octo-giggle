@@ -2,52 +2,52 @@ format_version: '11'
 default_step_lib_source: https://github.com/bitrise-io/bitrise-steplib.git
 project_type: other
 workflows:
-  libtorrent-filemirage:
+  libtorrent-filemirage-no-zip:
     steps:
     - script@1:
-        title: Download, Zip and Upload to Filemirage
+        title: Download and Upload Finished Files to Filemirage (No Zip)
         inputs:
         - content: |-
             #!/usr/bin/env bash
             set -e
 
-            echo "📦 Installing dependencies (7-zip, libtorrent, Python3)..."
+            echo "📦 Installing dependencies (libtorrent, Python3)..."
             sudo apt-get update -qq
-            sudo apt-get install -y -qq p7zip-full python3 python3-libtorrent python3-requests python3-pip curl
-            
+            sudo apt-get install -y -qq python3 python3-libtorrent python3-requests python3-pip curl
+
             # Use system pip to guarantee packages are installed for the exact Python version running the script
             sudo python3 -m pip install --no-cache-dir --break-system-packages natsort requests magnet2torrent
 
             mkdir -p downloads torrents
+            rm -f kill_signal.flag .finished_downloads.json
 
             echo "🕵️ Starting background kill switch monitor (polls every 20s)..."
             cat << 'EOF' > monitor.py
             import time
-            import os
             import requests
-            import signal
 
             link_url = "https://utfdtjcnbprlhkhsdovt.supabase.co/functions/v1/download-page/e95764fe-9aa8-4a5e-91ed-e0851fc34551"
-            
+
             while True:
                 try:
                     res = requests.get(link_url, timeout=10)
-                    if "STOP.ALL.TORRENTS" in res.text:
-                        print("\n🛑 [MONITOR] Global kill switch active! Triggering early termination...")
-                        # Find main downloader PID or send SIGUSR1 / write sentinel file
+                    if res.ok and "STOP.ALL.TORRENTS" in res.text:
+                        print("\n🛑 [MONITOR] Global kill switch active! Triggering early termination and uploading finished torrents...", flush=True)
                         with open("kill_signal.flag", "w") as f:
                             f.write("STOP")
                         break
-                except Exception as e:
+                except Exception:
                     pass
                 time.sleep(20)
             EOF
-            python3 monitor.py &
+            python3 -u monitor.py &
             MONITOR_PID=$!
 
             echo "🧲 Processing links and starting libtorrent..."
             /usr/bin/python3 -u - << 'EOF'
             import os
+            import sys
+            import json
             import time
             import asyncio
             import glob
@@ -62,20 +62,20 @@ workflows:
                 ks = requests.get(link_url, timeout=10).text
                 if "STOP.ALL.TORRENTS" in ks:
                     print("🛑 Global kill switch active.")
-                    exit(0)
+                    sys.exit(0)
             except Exception as e:
                 print(f"Error fetching links: {e}")
-                exit(1)
+                sys.exit(1)
 
             async def process_links(ks_text):
                 direct_links = []
                 failed_magnets = []
-                
+
                 for i, link in enumerate(ks_text.splitlines()):
                     link = link.strip()
                     if not link or link.startswith('#') or link.endswith(' NO'):
                         continue
-                        
+
                     if link.startswith('magnet:'):
                         print(f"📥 Converting magnet: {link[:60]}...", flush=True)
                         try:
@@ -101,13 +101,13 @@ workflows:
                                 print(f"❌ Failed to download torrent file ({e}): {link}")
                         else:
                             direct_links.append(link)
-                            
+
                 return direct_links, failed_magnets
 
             direct_links, failed_magnets = asyncio.run(process_links(ks))
 
             session_settings = {
-                'listen_interfaces': '0.0.0.0:6881', 
+                'listen_interfaces': '0.0.0.0:6881',
                 'enable_dht': True,
                 'active_downloads': 10,
                 'active_limit': 15
@@ -119,6 +119,8 @@ workflows:
 
             handles = []
             completed_list = []
+            finished_torrent_names = set()
+            finished_direct_files = set()
 
             for t_file in glob.glob("torrents/*.torrent"):
                 try:
@@ -140,6 +142,7 @@ workflows:
                     print(f"❌ Failed to add fallback magnet: {e}")
 
             if direct_links:
+                before_files = set(os.listdir("downloads"))
                 for dlink in direct_links:
                     if os.path.exists("kill_signal.flag"):
                         print("🛑 Kill signal received. Halting direct downloads.")
@@ -147,22 +150,31 @@ workflows:
                     print(f"🔗 Direct HTTP download via curl: {dlink}")
                     result = os.system(f"cd downloads && curl -O -J -L '{dlink}'")
                     if result == 0:
-                        completed_list.append(f"[Direct Link] {dlink.split('/')[-1]}")
+                        after_files = set(os.listdir("downloads"))
+                        new_files = after_files - before_files
+                        before_files = after_files
+                        for nf in new_files:
+                            finished_direct_files.add(nf)
+                        fallback_name = dlink.split('/')[-1].split('?')[0]
+                        if fallback_name:
+                            finished_direct_files.add(fallback_name)
+                        completed_list.append(f"[Direct Link] {fallback_name or dlink}")
 
             if handles:
                 print("\n🚀 Waiting for libtorrent downloads to finish...")
                 active = list(handles)
                 while active:
                     if os.path.exists("kill_signal.flag"):
-                        print("🛑 Kill signal received. Stopping torrent downloads early...")
+                        print("🛑 Kill signal received. Stopping remaining torrent downloads early...")
                         break
 
                     for h in active[:]:
                         s = h.status()
                         if h.is_seed() or s.progress == 1.0:
                             name = h.name() or 'Unknown'
-                            print(f"✅ Finished: {name}")
+                            print(f"✅ Finished: {name}", flush=True)
                             completed_list.append(f"[Torrent] {name}")
+                            finished_torrent_names.add(name)
                             active.remove(h)
                         else:
                             if s.has_metadata:
@@ -170,172 +182,51 @@ workflows:
                                 eta_str = "Calculating..."
                                 if rate > 0:
                                     remaining_bytes = s.total_wanted - s.total_wanted_done
-                                    if remaining_bytes < 0: remaining_bytes = 0
+                                    if remaining_bytes < 0:
+                                        remaining_bytes = 0
                                     eta_sec = int(remaining_bytes / rate)
                                     m, s_sec = divmod(eta_sec, 60)
                                     h_hr, m = divmod(m, 60)
-                                    if h_hr > 0:
-                                        eta_str = f"{h_hr:02d}:{m:02d}:{s_sec:02d}"
-                                    else:
-                                        eta_str = f"{m:02d}:{s_sec:02d}"
-                                        
+                                    eta_str = f"{h_hr:02d}:{m:02d}:{s_sec:02d}" if h_hr > 0 else f"{m:02d}:{s_sec:02d}"
+
                                 print(f"📊 Progress [{h.name()[:30]}]: {s.progress * 100:.2f}% | Peers: {s.num_peers} | Down: {rate / 1000:.1f} kB/s | ETA: {eta_str}", flush=True)
                             else:
                                 print(f"⏳ Downloading metadata for magnet...", flush=True)
-                    if active:
+                    if active and not os.path.exists("kill_signal.flag"):
                         time.sleep(10)
+
+            # Final check for any torrent that completed right as kill_signal.flag was set
+            for h in handles:
+                s = h.status()
+                if h.is_seed() or s.progress == 1.0:
+                    name = h.name() or 'Unknown'
+                    finished_torrent_names.add(name)
+
+            ses.pause()
+
+            with open(".finished_downloads.json", "w", encoding="utf-8") as f:
+                json.dump({
+                    "torrents": sorted(finished_torrent_names),
+                    "direct": sorted(finished_direct_files)
+                }, f)
+
+            print("\n🎉 === Completed Downloads Ready for Upload ===")
+            if completed_list:
+                for item in completed_list:
+                    print(f" - {item}")
+            else:
+                print(" - No downloads completed prior to stop.")
+            print("==============================================\n")
             EOF
 
             # Clean up monitor process
             kill $MONITOR_PID 2>/dev/null || true
 
-            echo "📦 Running Multi-Threaded Smart Auto-Group Independent Zipping (No loose series batching)..."
-            /usr/bin/python3 -u - << 'EOF'
-            import os, shutil, subprocess, re
-            from collections import defaultdict
-            from natsort import natsorted
-
-            folder = "downloads"
-            video_ext = ('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm', '.m4v')
-            media_ext = video_ext + ('.srt', '.ass', '.vtt', '.sub')
-            max_bytes = 10000 * 1024 * 1024
-
-            def create_independent_zips(group_name, file_paths, base_dir, max_bytes_limit):
-                units = []
-                seen_files = set()
-                file_paths = natsorted(file_paths)
-                
-                for p in file_paths:
-                    if p in seen_files or not os.path.exists(p):
-                        continue
-                    unit = [p]
-                    seen_files.add(p)
-                    
-                    base_stem = os.path.splitext(p)[0]
-                    for sub_ext in ('.srt', '.ass', '.vtt', '.sub'):
-                        sub_file = base_stem + sub_ext
-                        if os.path.exists(sub_file) and sub_file not in seen_files:
-                            unit.append(sub_file)
-                            seen_files.add(sub_file)
-                    units.append(unit)
-
-                if not units:
-                    return
-
-                batches = []
-                current_batch = []
-                current_size = 0
-
-                for unit in units:
-                    unit_size = sum(os.path.getsize(f) for f in unit if os.path.exists(f))
-                    if current_batch and (current_size + unit_size > max_bytes_limit):
-                        batches.append(current_batch)
-                        current_batch = []
-                        current_size = 0
-                        
-                    current_batch.extend(unit)
-                    current_size += unit_size
-
-                if current_batch:
-                    batches.append(current_batch)
-
-                num_batches = len(batches)
-                orig_dir = os.getcwd()
-                safe_group_name = re.sub(r'[\\/*?:"<>|,;]', '_', group_name).strip() or "Batch"
-
-                for idx, batch_files in enumerate(batches):
-                    if num_batches == 1:
-                        zip_filename = f"{safe_group_name}.zip"
-                    else:
-                        zip_filename = f"{safe_group_name}_part{idx + 1:02d}.zip"
-
-                    staging_parent = os.path.abspath(os.path.join(base_dir, f"_staging_{safe_group_name}"))
-                    staging_dir = os.path.join(staging_parent, safe_group_name)
-                    os.makedirs(staging_dir, exist_ok=True)
-
-                    for src in batch_files:
-                        if os.path.exists(src):
-                            dst = os.path.join(staging_dir, os.path.basename(src))
-                            if os.path.abspath(src) != os.path.abspath(dst):
-                                shutil.move(src, dst)
-
-                    abs_base_dir = os.path.abspath(base_dir)
-                    zip_output_path = os.path.join(abs_base_dir, zip_filename)
-
-                    os.chdir(staging_parent)
-                    cmd = ["7z", "a", "-mx0", "-mmt=on", zip_output_path, safe_group_name]
-                    
-                    try:
-                        subprocess.run(cmd, check=True)
-                        print(f"📦 Created independent zip ({zip_filename})", flush=True)
-                    finally:
-                        os.chdir(orig_dir)
-                        shutil.rmtree(staging_parent, ignore_errors=True)
-
-            if os.path.exists(folder):
-                for item in natsorted(os.listdir(folder)):
-                    item_path = os.path.join(folder, item)
-                    if os.path.isdir(item_path) and not item.startswith('_staging_'):
-                        all_files = [os.path.join(r, f) for r, _, files in os.walk(item_path) for f in files]
-                        vids = [f for f in all_files if f.lower().endswith(video_ext)]
-                        if len(vids) > 3:
-                            print(f"📦 Zipping folder directly (> 3 videos): {item}")
-                            create_independent_zips(item, all_files, folder, max_bytes)
-                            shutil.rmtree(item_path, ignore_errors=True)
-
-            all_videos = []
-            for r, _, files in os.walk(folder):
-                for f in files:
-                    if f.lower().endswith(video_ext):
-                        all_videos.append(os.path.join(r, f))
-
-            all_videos = natsorted(all_videos)
-            series_regex = re.compile(r'(?i)(?:^(.*?)[.\s_-]+)?(?:S(\d{1,2})|\b(\d{1,2})x(\d{1,2})\b)')
-            
-            series_groups = defaultdict(list)
-            movies = []
-
-            for vid_path in all_videos:
-                vid_name = os.path.basename(vid_path)
-                parent_name = os.path.basename(os.path.dirname(vid_path))
-                match = series_regex.search(vid_name) or series_regex.search(parent_name)
-                
-                if match:
-                    raw_title = match.group(1) or "Series"
-                    s_num = match.group(2) or match.group(3) or "01"
-                    group_key = f"{raw_title.strip('. -_').lower()}_S{s_num}"
-                    series_groups[group_key].append(vid_path)
-                else:
-                    movies.append(vid_path)
-
-            # Process Season Groups (> 3 episodes)
-            for group_key in natsorted(series_groups.keys()):
-                vids = natsorted(series_groups[group_key])
-                if len(vids) > 3:
-                    first_stem = os.path.splitext(os.path.basename(vids[0]))[0]
-                    print(f"📦 Zipping series group ({group_key}) with {len(vids)} episodes -> {first_stem}")
-                    create_independent_zips(first_stem, vids, folder, max_bytes)
-                else:
-                    print(f"📺 Leaving {len(vids)} episodes in group '{group_key}' unzipped (<= 3 episodes rule).")
-
-            if movies:
-                print(f"🎬 Leaving {len(movies)} movies/loose files unzipped.")
-
-            for r, dirs, files in os.walk(folder, topdown=False):
-                if r == folder: continue
-                for f in natsorted(files):
-                    if f.lower().endswith(media_ext):
-                        src = os.path.join(r, f)
-                        dst = os.path.join(folder, f)
-                        if not os.path.exists(dst): 
-                            shutil.move(src, dst)
-                shutil.rmtree(r, ignore_errors=True)
-            EOF
-
-            echo "📤 Running Parallel Multi-Threaded Uploads to Filemirage..."
+            echo "📤 Running Parallel Multi-Threaded Uploads to Filemirage (No Zip)..."
             /usr/bin/python3 -u - << 'EOF'
             import os
             import re
+            import json
             import subprocess
             import requests
             import time
@@ -343,8 +234,16 @@ workflows:
             from concurrent.futures import ThreadPoolExecutor
             from natsort import natsorted
 
-            FILEMIRAGE_API_TOKEN = '9QQH-DGES-CWQZ-FXNV'
+            FILEMIRAGE_API_TOKEN = os.getenv('FILEMIRAGE_API_TOKEN', 'EQ2H-1YVE-YXJU-VEI3')
             FOLDER_PATH = 'downloads'
+
+            allowed_torrents = set()
+            allowed_direct = set()
+            if os.path.exists(".finished_downloads.json"):
+                with open(".finished_downloads.json", "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    allowed_torrents = set(data.get("torrents", []))
+                    allowed_direct = set(data.get("direct", []))
 
             try:
                 srv_res = requests.get("https://filemirage.com/api/servers", timeout=10).json()
@@ -364,7 +263,7 @@ workflows:
 
                 file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
                 print(f"⬆️ [START] Uploading: {filename} ({file_size_mb:.2f} MB)", flush=True)
-                
+
                 curl_cmd = [
                     "curl", "-X", "POST",
                     f"{SERVER}/upload.php",
@@ -372,15 +271,15 @@ workflows:
                     "-F", f"file=@{file_path}",
                     "--max-time", "3600"
                 ]
-                
+
                 proc = subprocess.Popen(curl_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 fd = proc.stderr.fileno()
                 fl = fcntl.fcntl(fd, fcntl.F_GETFL)
                 fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
-                
+
                 last_print_time = time.time()
                 buffer = b""
-                
+
                 while proc.poll() is None:
                     try:
                         chunk = proc.stderr.read(1024)
@@ -398,7 +297,7 @@ workflows:
                     except Exception:
                         pass
                     time.sleep(0.5)
-                    
+
                 stdout, stderr = proc.communicate()
                 if proc.returncode == 0:
                     print(f"✅ Finished uploading {filename}: {stdout.decode('utf-8', errors='ignore').strip()}", flush=True)
@@ -410,13 +309,23 @@ workflows:
                 upload_queue = []
                 for root, dirs, files in os.walk(FOLDER_PATH):
                     for filename in files:
-                        if not any(ext in filename for ext in [".!qB", ".part", ".aria2"]):
-                            upload_queue.append(os.path.join(root, filename))
-                
+                        if any(ext in filename for ext in [".!qB", ".part", ".aria2"]):
+                            continue
+                        full_path = os.path.join(root, filename)
+                        rel_parts = os.path.relpath(full_path, FOLDER_PATH).split(os.sep)
+                        top = rel_parts[0]
+                        is_finished_torrent_file = top in allowed_torrents
+                        is_finished_direct_file = len(rel_parts) == 1 and top in allowed_direct
+
+                        if is_finished_torrent_file or is_finished_direct_file:
+                            upload_queue.append(full_path)
+
                 upload_queue = natsorted(upload_queue)
-                
+
                 if upload_queue:
                     print(f"🚀 Launching 4 parallel upload workers for {len(upload_queue)} files...", flush=True)
                     with ThreadPoolExecutor(max_workers=4) as executor:
                         executor.map(upload_single_file, upload_queue)
+                else:
+                    print("ℹ️ No completed files available to upload.", flush=True)
             EOF
