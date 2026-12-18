@@ -2,10 +2,10 @@ format_version: '11'
 default_step_lib_source: https://github.com/bitrise-io/bitrise-steplib.git
 project_type: other
 workflows:
-  libtorrent-filemirage:
+  libtorrent-filemirage-no-zip:
     steps:
     - script@1:
-        title: Download and Upload Finished Files to Filemirage (No Zip)
+        title: Download and Upload Finished Files to Filemirage (No Zip, No NFO/TXT/Images)
         inputs:
         - content: |-
             #!/usr/bin/env bash
@@ -222,7 +222,7 @@ workflows:
             # Clean up monitor process
             kill $MONITOR_PID 2>/dev/null || true
 
-            echo "📤 Running Parallel Multi-Threaded Uploads to Filemirage (No Zip)..."
+            echo "📤 Running Parallel Multi-Threaded Uploads to Filemirage (No Zip, No NFO/TXT/Images)..."
             /usr/bin/python3 -u - << 'EOF'
             import os
             import re
@@ -234,8 +234,13 @@ workflows:
             from concurrent.futures import ThreadPoolExecutor
             from natsort import natsorted
 
-            FILEMIRAGE_API_TOKEN = os.getenv('FILEMIRAGE_API_TOKEN', 'EQ2H-1YVE-YXJU-VEI3')
+            FILEMIRAGE_API_TOKEN = os.getenv('FILEMIRAGE_API_TOKEN', '9QQH-DGES-CWQZ-FXNV')
             FOLDER_PATH = 'downloads'
+
+            EXCLUDED_EXTS = (
+                ".nfo", ".txt",
+                ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".ico", ".tiff", ".tif"
+            )
 
             allowed_torrents = set()
             allowed_direct = set()
@@ -307,9 +312,14 @@ workflows:
 
             if os.path.exists(FOLDER_PATH):
                 upload_queue = []
+                skipped_count = 0
                 for root, dirs, files in os.walk(FOLDER_PATH):
                     for filename in files:
-                        if any(ext in filename for ext in [".!qB", ".part", ".aria2"]):
+                        lower_name = filename.lower()
+                        if any(ext in lower_name for ext in (".!qB".lower(), ".part", ".aria2")):
+                            continue
+                        if lower_name.endswith(EXCLUDED_EXTS):
+                            skipped_count += 1
                             continue
                         full_path = os.path.join(root, filename)
                         rel_parts = os.path.relpath(full_path, FOLDER_PATH).split(os.sep)
@@ -321,6 +331,9 @@ workflows:
                             upload_queue.append(full_path)
 
                 upload_queue = natsorted(upload_queue)
+
+                if skipped_count:
+                    print(f"⏭️ Skipped {skipped_count} excluded (.nfo/.txt/image) file(s).", flush=True)
 
                 if upload_queue:
                     print(f"🚀 Launching 4 parallel upload workers for {len(upload_queue)} files...", flush=True)
